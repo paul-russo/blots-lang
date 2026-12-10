@@ -420,16 +420,54 @@ mod evaluate_tests {
         let reentry =
             evaluate("f = x => (x into f)\noutput r = f(1)", empty_inputs.clone()).unwrap();
         let reentry_obj: serde_json::Value = serde_wasm_bindgen::from_value(reentry).unwrap();
-        assert!(
-            reentry_obj["error"]["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("maximum callback nesting depth")
-        );
+        assert!(reentry_obj["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("maximum callback nesting depth"));
 
         let fact = evaluate("output big = (2 ^ 60)!", empty_inputs).unwrap();
         let fact_obj: serde_json::Value = serde_wasm_bindgen::from_value(fact).unwrap();
         assert!(fact_obj["result"].is_object());
+    }
+
+    #[wasm_bindgen_test]
+    fn test_evaluate_statement_col_ids_and_pest_fallback() {
+        let empty_inputs =
+            serde_wasm_bindgen::to_value(&IndexMap::<String, SerializableValue>::new()).unwrap();
+
+        let source = "  (1 + 2)  // trailing\n// standalone\noutput greeting = \"🎉\" +\n  \"é\"\noutput greeting";
+        let result = evaluate(source, empty_inputs.clone()).unwrap();
+        let result_obj: serde_json::Value = serde_wasm_bindgen::from_value(result).unwrap();
+        let values = result_obj["result"]["values"].as_object().unwrap();
+
+        assert_eq!(values.len(), 3);
+        assert_eq!(values["1-3__1-10"]["Number"], serde_json::json!(3));
+        assert_eq!(values["3-1__4-6"]["String"], serde_json::json!("🎉é"));
+        assert_eq!(values["5-1__5-16"]["String"], serde_json::json!("🎉é"));
+        assert_eq!(
+            result_obj["result"]["outputs"],
+            serde_json::json!(["greeting"])
+        );
+
+        // Chained infix/postfix beyond fast_parser's MAX_DEPTH falls back to pest and hits
+        // the AST/nesting depth limits instead of bypassing them.
+        let deep_add = std::iter::repeat_n("1", 210)
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let deep_result = evaluate(&deep_add, empty_inputs.clone()).unwrap();
+        let deep_obj: serde_json::Value = serde_wasm_bindgen::from_value(deep_result).unwrap();
+        assert!(deep_obj["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("maximum nesting depth"));
+
+        let deep_fact = format!("1{}", "!".repeat(210));
+        let fact_result = evaluate(&deep_fact, empty_inputs).unwrap();
+        let fact_obj: serde_json::Value = serde_wasm_bindgen::from_value(fact_result).unwrap();
+        assert!(fact_obj["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("maximum nesting depth"));
     }
 }
 
@@ -1080,12 +1118,10 @@ mod evaluate_inline_expressions_tests {
         let result = evaluate_inline_expressions(expressions, inputs).unwrap();
         let results: Vec<serde_json::Value> = serde_wasm_bindgen::from_value(result).unwrap();
         assert_eq!(results.len(), 1);
-        assert!(
-            results[0]["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Failed to convert input 'bad_fn'")
-        );
+        assert!(results[0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Failed to convert input 'bad_fn'"));
     }
 
     #[wasm_bindgen_test]
@@ -1110,5 +1146,36 @@ mod evaluate_inline_expressions_tests {
         assert_eq!(results[1]["value"]["Number"], serde_json::json!(99));
         assert_eq!(results[2]["value"]["Number"], serde_json::json!(7));
         assert_eq!(results[3]["value"]["Number"], serde_json::json!(42));
+    }
+
+    #[wasm_bindgen_test]
+    fn test_evaluate_inline_expressions_empty_and_comment() {
+        let expressions = serde_wasm_bindgen::to_value(&vec![
+            "",
+            "   ",
+            "// comment only",
+            "// leading comment\n2 + 3",
+            "output x = 3 + 4",
+        ])
+        .unwrap();
+        let inputs = serde_wasm_bindgen::to_value(&serde_json::json!({})).unwrap();
+
+        let result = evaluate_inline_expressions(expressions, inputs).unwrap();
+        let results: Vec<serde_json::Value> = serde_wasm_bindgen::from_value(result).unwrap();
+        assert_eq!(results.len(), 5);
+        assert_eq!(
+            results[0]["error"],
+            serde_json::json!("No expression found")
+        );
+        assert_eq!(
+            results[1]["error"],
+            serde_json::json!("No expression found")
+        );
+        assert_eq!(
+            results[2]["error"],
+            serde_json::json!("No expression found")
+        );
+        assert_eq!(results[3]["value"]["Number"], serde_json::json!(5));
+        assert_eq!(results[4]["value"]["Number"], serde_json::json!(7));
     }
 }
