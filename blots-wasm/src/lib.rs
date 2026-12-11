@@ -1,15 +1,16 @@
 use anyhow::Result;
 use blots_core::{
-    ast::{Expr, Spanned},
+    ast::{Expr, Spanned, SpannedExpr},
     ast_to_source::is_valid_identifier,
     environment::Environment,
     error::RuntimeError,
-    expressions::{evaluate_statement_pairs, pairs_to_expr_with_comments},
+    expressions::{evaluate_statement, pairs_to_expr, pairs_to_expr_with_comments},
+    fast_parser::{parse_program, parse_program_spanned, SpannedStatement, Statement},
     formatter::{format_expr, join_statements_with_spacing},
     functions::get_built_in_function_idents,
-    heap::{CONSTANTS, Heap},
+    heap::{Heap, CONSTANTS},
     intern::Symbol,
-    parser::{Rule, Token, get_pairs, get_tokens},
+    parser::{get_pairs, get_tokens, Rule, Token},
     values::{SerializableValue, Value},
 };
 use indexmap::{IndexMap, IndexSet};
@@ -90,10 +91,41 @@ fn extract_runtime_error_range(
     })
 }
 
+/// Evaluate one statement, record its value under `col_id`, and reclaim heap garbage.
+fn eval_and_record_statement(
+    ast: &SpannedExpr,
+    col_id: String,
+    source: &Rc<str>,
+    heap: &Rc<RefCell<Heap>>,
+    bindings: &Rc<Environment>,
+    values: &mut HashMap<String, Value>,
+) -> Result<(), RuntimeError> {
+    // The values of the statements so far are serialized at the end, so
+    // they are what this statement has to leave reachable, wherever a
+    // compaction pass in the middle of it moves them.
+    let mut held: Vec<&mut Value> = values.values_mut().collect();
+    let value = evaluate_statement(
+        ast,
+        Rc::clone(heap),
+        Rc::clone(bindings),
+        Rc::clone(source),
+        &mut held,
+    )?;
+
+    values.insert(col_id, value);
+
+    // Statement boundary: reclaim heap garbage. Earlier statements' values are
+    // still serialized at the end, so they count as roots and are rewritten in
+    // place if compaction moves them.
+    let mut extra_roots: Vec<&mut Value> = values.values_mut().collect();
+    heap.borrow_mut()
+        .compact_if_grown(bindings, &mut extra_roots);
+
+    Ok(())
+}
+
 #[wasm_bindgen]
 pub fn evaluate(expr: &str, inputs_js: JsValue) -> Result<JsValue, JsError> {
-    let expr_owned = String::from(expr);
-
     // Parse inputs
     let inputs_given: IndexMap<String, SerializableValue> =
         match serde_wasm_bindgen::from_value(inputs_js) {
@@ -128,7 +160,7 @@ pub fn evaluate(expr: &str, inputs_js: JsValue) -> Result<JsValue, JsError> {
         Ok(inputs) => inputs,
         Err(e) => {
             let serializer = serde_wasm_bindgen::Serializer::json_compatible();
-            let offsets = StringOffsets::new(&expr_owned);
+            let offsets = StringOffsets::new(expr);
             return Ok(EvaluateResponse::Error {
                 error: ErrorInfo {
                     message: e.message.clone(),
@@ -145,86 +177,119 @@ pub fn evaluate(expr: &str, inputs_js: JsValue) -> Result<JsValue, JsError> {
         heap.borrow_mut().insert_record(inputs),
     );
 
-    // Parse the expression
-    let pairs = match get_pairs(&expr_owned) {
-        Ok(pairs) => pairs,
-        Err(e) => {
-            let serializer = serde_wasm_bindgen::Serializer::json_compatible();
-            let offsets = StringOffsets::new(&expr_owned);
-            return Ok(EvaluateResponse::Error {
-                error: ErrorInfo {
-                    message: format!("Parsing error: {}", e),
-                    range: extract_pest_error_range(&e, &offsets),
-                },
-            }
-            .serialize(&serializer)?);
-        }
-    };
-
+    let source: Rc<str> = Rc::from(expr);
     let mut outputs = IndexSet::new();
     let mut values = HashMap::new();
 
-    for pair in pairs {
-        match pair.as_rule() {
-            Rule::statement => {
-                if let Some(inner_pair) = pair.into_inner().next() {
-                    let rule = inner_pair.as_rule();
+    if let Some(statements) = parse_program_spanned(expr) {
+        for SpannedStatement { statement, range } in statements {
+            let ast = match statement {
+                // Skip comments - they don't need to be evaluated
+                Statement::Comment => continue,
+                Statement::Expression(ast) => ast,
+                Statement::Output { name, expr, .. } => {
+                    outputs.insert(name.as_str().to_string());
+                    expr
+                }
+            };
 
-                    // Skip comments - they don't need to be evaluated
-                    if rule == Rule::comment {
-                        continue;
-                    }
+            let col_id = format!(
+                "{}-{}__{}-{}",
+                range.start_line, range.start_col, range.end_line, range.end_col
+            );
 
-                    let start_line_col = inner_pair.as_span().start_pos().line_col();
-                    let end_line_col = inner_pair.as_span().end_pos().line_col();
+            if let Err(e) =
+                eval_and_record_statement(&ast, col_id, &source, &heap, &bindings, &mut values)
+            {
+                let serializer = serde_wasm_bindgen::Serializer::json_compatible();
+                let offsets = StringOffsets::new(expr);
+                return Ok(EvaluateResponse::Error {
+                    error: ErrorInfo {
+                        message: e.message.clone(),
+                        range: extract_runtime_error_range(&e, &offsets),
+                    },
+                }
+                .serialize(&serializer)?);
+            }
+        }
+    } else {
+        // Fall back to pest for syntax errors and grammar corners left to pest.
+        let pairs = match get_pairs(expr) {
+            Ok(pairs) => pairs,
+            Err(e) => {
+                let serializer = serde_wasm_bindgen::Serializer::json_compatible();
+                let offsets = StringOffsets::new(expr);
+                return Ok(EvaluateResponse::Error {
+                    error: ErrorInfo {
+                        message: format!("Parsing error: {}", e),
+                        range: extract_pest_error_range(&e, &offsets),
+                    },
+                }
+                .serialize(&serializer)?);
+            }
+        };
 
-                    let inner_pairs = inner_pair.into_inner();
+        for pair in pairs {
+            match pair.as_rule() {
+                Rule::statement => {
+                    if let Some(inner_pair) = pair.into_inner().next() {
+                        let rule = inner_pair.as_rule();
 
-                    if rule == Rule::output_declaration {
-                        let mut inner_pairs_clone = inner_pairs.clone();
+                        // Skip comments - they don't need to be evaluated
+                        if rule == Rule::comment {
+                            continue;
+                        }
 
-                        let next_token = inner_pairs_clone.next().unwrap(); // Skip the output keyword.
-                        let output_name = match next_token.as_rule() {
-                            Rule::identifier => next_token.as_str().to_string(),
-                            Rule::assignment => {
-                                let next_inner_token = next_token.into_inner().next().unwrap();
-                                match next_inner_token.as_rule() {
-                                    Rule::identifier => next_inner_token.as_str().to_string(),
-                                    _ => {
-                                        unreachable!(
-                                            "unexpected rule: {:?}",
-                                            next_inner_token.as_rule()
-                                        )
+                        let start_line_col = inner_pair.as_span().start_pos().line_col();
+                        let end_line_col = inner_pair.as_span().end_pos().line_col();
+
+                        let inner_pairs = inner_pair.into_inner();
+
+                        if rule == Rule::output_declaration {
+                            let mut inner_pairs_clone = inner_pairs.clone();
+
+                            let next_token = inner_pairs_clone.next().unwrap(); // Skip the output keyword.
+                            let output_name = match next_token.as_rule() {
+                                Rule::identifier => next_token.as_str().to_string(),
+                                Rule::assignment => {
+                                    let next_inner_token = next_token.into_inner().next().unwrap();
+                                    match next_inner_token.as_rule() {
+                                        Rule::identifier => next_inner_token.as_str().to_string(),
+                                        _ => {
+                                            unreachable!(
+                                                "unexpected rule: {:?}",
+                                                next_inner_token.as_rule()
+                                            )
+                                        }
                                     }
                                 }
-                            }
-                            _ => unreachable!("unexpected rule: {:?}", next_token.as_rule()),
-                        };
+                                _ => unreachable!("unexpected rule: {:?}", next_token.as_rule()),
+                            };
 
-                        outputs.insert(output_name);
-                    }
+                            outputs.insert(output_name);
+                        }
 
-                    let col_id = format!(
-                        "{}-{}__{}-{}",
-                        start_line_col.0, start_line_col.1, end_line_col.0, end_line_col.1
-                    );
+                        let col_id = format!(
+                            "{}-{}__{}-{}",
+                            start_line_col.0, start_line_col.1, end_line_col.0, end_line_col.1
+                        );
 
-                    // The values of the statements so far are serialized at the end, so
-                    // they are what this statement has to leave reachable, wherever a
-                    // compaction pass in the middle of it moves them.
-                    let mut held: Vec<&mut Value> = values.values_mut().collect();
+                        let result = pairs_to_expr(inner_pairs)
+                            .map_err(RuntimeError::from)
+                            .and_then(|ast| {
+                                eval_and_record_statement(
+                                    &ast,
+                                    col_id,
+                                    &source,
+                                    &heap,
+                                    &bindings,
+                                    &mut values,
+                                )
+                            });
 
-                    let value = match evaluate_statement_pairs(
-                        inner_pairs,
-                        Rc::clone(&heap),
-                        Rc::clone(&bindings),
-                        &expr_owned,
-                        &mut held,
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => {
+                        if let Err(e) = result {
                             let serializer = serde_wasm_bindgen::Serializer::json_compatible();
-                            let offsets = StringOffsets::new(&expr_owned);
+                            let offsets = StringOffsets::new(expr);
                             return Ok(EvaluateResponse::Error {
                                 error: ErrorInfo {
                                     message: e.message.clone(),
@@ -233,20 +298,11 @@ pub fn evaluate(expr: &str, inputs_js: JsValue) -> Result<JsValue, JsError> {
                             }
                             .serialize(&serializer)?);
                         }
-                    };
-
-                    values.insert(col_id, value);
-
-                    // Statement boundary: reclaim heap garbage. Earlier statements' values are
-                    // still serialized at the end, so they count as roots and are rewritten in
-                    // place if compaction moves them.
-                    let mut extra_roots: Vec<&mut Value> = values.values_mut().collect();
-                    heap.borrow_mut()
-                        .compact_if_grown(&bindings, &mut extra_roots);
+                    }
                 }
+                Rule::EOI => {}
+                rule => unreachable!("unexpected rule: {:?}", rule),
             }
-            Rule::EOI => {}
-            rule => unreachable!("unexpected rule: {:?}", rule),
         }
     }
 
@@ -263,7 +319,7 @@ pub fn evaluate(expr: &str, inputs_js: JsValue) -> Result<JsValue, JsError> {
         Ok(v) => v,
         Err(e) => {
             let serializer = serde_wasm_bindgen::Serializer::json_compatible();
-            let offsets = StringOffsets::new(&expr_owned);
+            let offsets = StringOffsets::new(expr);
             return Ok(EvaluateResponse::Error {
                 error: ErrorInfo {
                     message: e.message.clone(),
@@ -289,7 +345,7 @@ pub fn evaluate(expr: &str, inputs_js: JsValue) -> Result<JsValue, JsError> {
         Ok(v) => v,
         Err(e) => {
             let serializer = serde_wasm_bindgen::Serializer::json_compatible();
-            let offsets = StringOffsets::new(&expr_owned);
+            let offsets = StringOffsets::new(expr);
             return Ok(EvaluateResponse::Error {
                 error: ErrorInfo {
                     message: e.message.clone(),
@@ -396,6 +452,27 @@ pub fn evaluate_inline_expressions(
     Ok(results.serialize(&serializer)?)
 }
 
+fn eval_inline_ast(
+    ast: &SpannedExpr,
+    expr: &str,
+    heap: Rc<RefCell<Heap>>,
+    bindings: Rc<Environment>,
+) -> ExpressionResult {
+    match evaluate_statement(ast, Rc::clone(&heap), bindings, expr.into(), &mut []) {
+        Ok(value) => match value.to_serializable_value(&heap.borrow()) {
+            Ok(serializable) => ExpressionResult::Value {
+                value: serializable,
+            },
+            Err(e) => ExpressionResult::Error {
+                error: format!("Serialization error: {}", e),
+            },
+        },
+        Err(e) => ExpressionResult::Error {
+            error: format!("Evaluation error: {}", e),
+        },
+    }
+}
+
 fn evaluate_single_inline_expression(
     expr: &str,
     inputs_given: &IndexMap<String, SerializableValue>,
@@ -437,9 +514,23 @@ fn evaluate_single_inline_expression(
         }
     }
 
-    // Parse the expression
-    let expr_string = expr.to_string();
-    let pairs = match get_pairs(&expr_string) {
+    if let Some(statements) = parse_program(expr) {
+        for statement in statements {
+            match statement {
+                Statement::Comment => continue,
+                Statement::Expression(ast) | Statement::Output { expr: ast, .. } => {
+                    return eval_inline_ast(&ast, expr, heap, bindings);
+                }
+            }
+        }
+
+        return ExpressionResult::Error {
+            error: "No expression found".to_string(),
+        };
+    }
+
+    // Fall back to pest for syntax errors and grammar corners left to pest.
+    let pairs = match get_pairs(expr) {
         Ok(pairs) => pairs,
         Err(e) => {
             return ExpressionResult::Error {
@@ -448,38 +539,25 @@ fn evaluate_single_inline_expression(
         }
     };
 
-    // Find and evaluate the first statement/expression
+    // Find and evaluate the first non-comment statement/expression
     for pair in pairs {
         match pair.as_rule() {
             Rule::statement => {
                 if let Some(inner_pair) = pair.into_inner().next() {
-                    let inner_pairs = inner_pair.into_inner();
+                    if inner_pair.as_rule() == Rule::comment {
+                        continue;
+                    }
 
-                    match evaluate_statement_pairs(
-                        inner_pairs,
-                        Rc::clone(&heap),
-                        Rc::clone(&bindings),
-                        expr,
-                        &mut [],
-                    ) {
-                        Ok(value) => match value.to_serializable_value(&heap.borrow()) {
-                            Ok(serializable) => {
-                                return ExpressionResult::Value {
-                                    value: serializable,
-                                };
-                            }
-                            Err(e) => {
-                                return ExpressionResult::Error {
-                                    error: format!("Serialization error: {}", e),
-                                };
-                            }
-                        },
+                    let ast = match pairs_to_expr(inner_pair.into_inner()) {
+                        Ok(ast) => ast,
                         Err(e) => {
                             return ExpressionResult::Error {
                                 error: format!("Evaluation error: {}", e),
                             };
                         }
-                    }
+                    };
+
+                    return eval_inline_ast(&ast, expr, heap, bindings);
                 }
             }
             Rule::EOI => continue,

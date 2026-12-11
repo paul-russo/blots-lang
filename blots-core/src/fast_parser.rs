@@ -39,9 +39,32 @@ pub enum Statement {
     Comment,
 }
 
+/// 1-based inclusive start and exclusive end line/column bounds of a top-level statement,
+/// matching `pest::Span::start_pos().line_col()` and `end_pos().line_col()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatementRange {
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+}
+
+/// One top-level statement of a program together with its source line/column bounds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpannedStatement {
+    pub statement: Statement,
+    pub range: StatementRange,
+}
+
 /// Parse a whole program, or return `None` to have the caller parse it with pest instead.
 pub fn parse_program(source: &str) -> Option<Vec<Statement>> {
     Parser::new(source).program()
+}
+
+/// Parse a whole program with statement line/column ranges, or return `None` to have the caller
+/// parse it with pest instead.
+pub fn parse_program_spanned(source: &str) -> Option<Vec<SpannedStatement>> {
+    Parser::new(source).program_spanned()
 }
 
 /// Nesting beyond this is left to pest, so that this parser never decides how deep is too deep.
@@ -339,9 +362,26 @@ impl<'s> Parser<'s> {
     // ---- Statements ------------------------------------------------------------------------
 
     /// `input = SOI ~ statement? ~ (NEWLINE ~ statement?)* ~ EOI`
-    fn program(mut self) -> Option<Vec<Statement>> {
+    fn program(self) -> Option<Vec<Statement>> {
         let mut statements = Vec::new();
+        self.parse_statements::<false>(|statement, _| statements.push(statement))?;
 
+        Some(statements)
+    }
+
+    fn program_spanned(self) -> Option<Vec<SpannedStatement>> {
+        let mut statements = Vec::new();
+        self.parse_statements::<true>(|statement, range| {
+            statements.push(SpannedStatement { statement, range });
+        })?;
+
+        Some(statements)
+    }
+
+    fn parse_statements<const SPANNED: bool>(
+        mut self,
+        mut push: impl FnMut(Statement, StatementRange),
+    ) -> Option<()> {
         loop {
             self.pos = self.spaces_end(self.pos);
             if self.pos == self.bytes.len() {
@@ -354,17 +394,46 @@ impl<'s> Parser<'s> {
                 continue;
             }
 
-            if self.at_comment(self.pos) {
-                self.pos = self.comment_end(self.pos);
-                statements.push(Statement::Comment);
+            let start = self.pos;
+            let (start_line, start_col) = if SPANNED {
+                self.line_col(start)
             } else {
-                statements.push(self.statement()?);
+                (0, 0)
+            };
+
+            let (statement, end) = if self.at_comment(self.pos) {
+                self.pos = self.comment_end(self.pos);
+                (Statement::Comment, self.pos)
+            } else {
+                let statement = self.statement()?;
+                let end = self.pos;
 
                 let comment = self.spaces_end(self.pos);
                 if self.at_comment(comment) {
                     self.pos = self.comment_end(comment);
                 }
-            }
+
+                (statement, end)
+            };
+
+            let range = if SPANNED {
+                let (end_line, end_col) = self.line_col(end);
+                StatementRange {
+                    start_line,
+                    start_col,
+                    end_line,
+                    end_col,
+                }
+            } else {
+                StatementRange {
+                    start_line: 0,
+                    start_col: 0,
+                    end_line: 0,
+                    end_col: 0,
+                }
+            };
+
+            push(statement, range);
 
             let line_end = self.spaces_end(self.pos);
             if line_end == self.bytes.len() {
@@ -376,7 +445,7 @@ impl<'s> Parser<'s> {
             self.note_line(next);
         }
 
-        Some(statements)
+        Some(())
     }
 
     /// `output_declaration | expression`, the alternatives of `statement` that are not comments.
@@ -455,9 +524,16 @@ impl<'s> Parser<'s> {
         min_precedence: u8,
         in_lambda: bool,
     ) -> Parse<SpannedExpr> {
+        let saved_depth = self.depth;
+
         while let Some(infix) = self.peek_infix(in_lambda) {
             if infix.precedence <= min_precedence {
                 break;
+            }
+
+            if self.depth == MAX_DEPTH {
+                self.depth = saved_depth;
+                return Err(Stop::Defer);
             }
 
             let before = self.pos;
@@ -467,6 +543,8 @@ impl<'s> Parser<'s> {
             } else {
                 infix.precedence
             };
+
+            self.depth += 1;
 
             match self.binary(right_min, in_lambda) {
                 Ok(right) => {
@@ -482,13 +560,19 @@ impl<'s> Parser<'s> {
                 // An operator with no operand after it ends the expression before the
                 // operator: `where = 3` on the line after an expression is a new statement.
                 Err(Stop::NoMatch) => {
+                    self.depth -= 1;
                     self.pos = before;
                     self.no_infix_at = before;
                     break;
                 }
-                Err(Stop::Defer) => return Err(Stop::Defer),
+                Err(Stop::Defer) => {
+                    self.depth = saved_depth;
+                    return Err(Stop::Defer);
+                }
             }
         }
+
+        self.depth = saved_depth;
 
         Ok(left)
     }
@@ -627,39 +711,76 @@ impl<'s> Parser<'s> {
 
     /// `postfix_op* = (factorial | access | call_list | dot_access)*`
     fn postfix(&mut self, mut expr: SpannedExpr) -> Parse<SpannedExpr> {
+        let saved_depth = self.depth;
+
         loop {
             let start = self.pos;
-
-            expr = match self.at(start) {
-                b'(' => self.call(expr)?,
-                b'[' => self.access(expr)?,
+            let step = match self.at(start) {
+                b'(' => {
+                    if self.depth == MAX_DEPTH {
+                        Err(Stop::Defer)
+                    } else {
+                        self.depth += 1;
+                        self.call(expr)
+                    }
+                }
+                b'[' => {
+                    if self.depth == MAX_DEPTH {
+                        Err(Stop::Defer)
+                    } else {
+                        self.depth += 1;
+                        self.access(expr)
+                    }
+                }
                 b'.' => {
                     // dot_access = "." ~ identifier
                     let Some(end) = self.identifier_end(start + 1) else {
+                        self.depth = saved_depth;
                         return Ok(expr);
                     };
 
-                    self.pos = end;
-                    Spanned::new(
-                        Expr::DotAccess {
-                            expr: Box::new(expr),
-                            field: self.source[start + 1..end].to_string(),
-                        },
-                        self.span(start, end),
-                    )
+                    if self.depth == MAX_DEPTH {
+                        Err(Stop::Defer)
+                    } else {
+                        self.depth += 1;
+                        self.pos = end;
+                        Ok(Spanned::new(
+                            Expr::DotAccess {
+                                expr: Box::new(expr),
+                                field: self.source[start + 1..end].to_string(),
+                            },
+                            self.span(start, end),
+                        ))
+                    }
                 }
                 b'!' => {
-                    self.pos = start + 1;
-                    Spanned::new(
-                        Expr::PostfixOp {
-                            op: PostfixOp::Factorial,
-                            expr: Box::new(expr),
-                        },
-                        self.span(start, start + 1),
-                    )
+                    if self.depth == MAX_DEPTH {
+                        Err(Stop::Defer)
+                    } else {
+                        self.depth += 1;
+                        self.pos = start + 1;
+                        Ok(Spanned::new(
+                            Expr::PostfixOp {
+                                op: PostfixOp::Factorial,
+                                expr: Box::new(expr),
+                            },
+                            self.span(start, start + 1),
+                        ))
+                    }
                 }
-                _ => return Ok(expr),
+                _ => {
+                    self.depth = saved_depth;
+                    return Ok(expr);
+                }
             };
+
+            match step {
+                Ok(wrapped) => expr = wrapped,
+                Err(err) => {
+                    self.depth = saved_depth;
+                    return Err(err);
+                }
+            }
         }
     }
 
@@ -1361,10 +1482,10 @@ impl<'s> Parser<'s> {
 mod tests {
     use super::*;
     use crate::expressions::pairs_to_expr;
-    use crate::parser::{Rule, get_pairs};
+    use crate::parser::{get_pairs, Rule};
 
     /// What pest and `pairs_to_expr` make of `source`, statement by statement.
-    fn reference(source: &str) -> Option<Vec<Statement>> {
+    fn reference(source: &str) -> Option<Vec<SpannedStatement>> {
         let mut statements = Vec::new();
 
         for pair in get_pairs(source).ok()? {
@@ -1373,7 +1494,17 @@ mod tests {
             }
 
             let inner = pair.into_inner().next().unwrap();
-            statements.push(match inner.as_rule() {
+            let span = inner.as_span();
+            let (start_line, start_col) = span.start_pos().line_col();
+            let (end_line, end_col) = span.end_pos().line_col();
+            let range = StatementRange {
+                start_line,
+                start_col,
+                end_line,
+                end_col,
+            };
+
+            let statement = match inner.as_rule() {
                 Rule::expression => Statement::Expression(pairs_to_expr(inner.into_inner()).ok()?),
                 Rule::output_declaration => {
                     let first = inner.clone().into_inner().next().unwrap();
@@ -1391,16 +1522,20 @@ mod tests {
                 }
                 Rule::comment => Statement::Comment,
                 rule => unreachable!("unexpected rule: {:?}", rule),
-            });
+            };
+
+            statements.push(SpannedStatement { statement, range });
         }
 
         Some(statements)
     }
 
     /// Check that this parser either leaves `source` to pest or reads exactly what pest reads,
-    /// spans included (which `PartialEq` on the AST ignores). Returns whether it read it.
+    /// spans and statement ranges included (which `PartialEq` on the AST ignores). Returns
+    /// whether it read it.
     fn check(source: &str) -> bool {
-        let Some(statements) = parse_program(source) else {
+        let Some(statements) = parse_program_spanned(source) else {
+            assert_eq!(parse_program(source), None);
             return false;
         };
 
@@ -1411,6 +1546,11 @@ mod tests {
             "the parsers disagree on {:?}",
             source
         );
+
+        let unscoped =
+            parse_program(source).expect("parse_program agreed with parse_program_spanned");
+        let stripped: Vec<Statement> = statements.into_iter().map(|s| s.statement).collect();
+        assert_eq!(format!("{:#?}", unscoped), format!("{:#?}", stripped));
 
         true
     }
@@ -1617,6 +1757,52 @@ mod tests {
 
         let negated = format!("{}1", "-".repeat(MAX_DEPTH + 1));
         assert_eq!(parse_program(&negated), None);
+
+        let chained_add = std::iter::repeat_n("1", MAX_DEPTH + 2)
+            .collect::<Vec<_>>()
+            .join(" + ");
+        assert_eq!(parse_program(&chained_add), None);
+
+        let chained_factorial = format!("1{}", "!".repeat(MAX_DEPTH + 1));
+        assert_eq!(parse_program(&chained_factorial), None);
+
+        let chained_dot = format!("a{}", ".b".repeat(MAX_DEPTH + 1));
+        assert_eq!(parse_program(&chained_dot), None);
+    }
+
+    #[test]
+    fn statement_ranges_match_pest_for_multiline_output_and_unicode() {
+        let source = "  (1 + 2)  // trailing\noutput result = \"🎉\" +\n  \"é\"\n// comment";
+        let statements = parse_program_spanned(source).unwrap();
+        assert_eq!(statements.len(), 3);
+        assert_eq!(
+            statements[0].range,
+            StatementRange {
+                start_line: 1,
+                start_col: 3,
+                end_line: 1,
+                end_col: 10,
+            }
+        );
+        assert_eq!(
+            statements[1].range,
+            StatementRange {
+                start_line: 2,
+                start_col: 1,
+                end_line: 3,
+                end_col: 6,
+            }
+        );
+        assert_eq!(
+            statements[2].range,
+            StatementRange {
+                start_line: 4,
+                start_col: 1,
+                end_line: 4,
+                end_col: 11,
+            }
+        );
+        assert!(check(source));
     }
 
     #[test]
