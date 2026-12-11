@@ -534,29 +534,25 @@ impl Vm {
             }
             Op::IterPrep => {
                 let slot = self.register_slot(a);
-                let (first, end) = self.iter_bounds(self.stack[slot + 1])?;
-
-                self.set_state_at(slot, first as u64);
-                self.set_state_at(slot + 4, end as u64);
+                self.check_iter_list(self.stack[slot + 1])?;
+                self.set_state_at(slot, 0);
             }
             Op::IterList => {
                 let slot = self.register_slot(a);
 
-                match self.list_bounds(self.stack[slot + 1]) {
-                    Some((first, end)) => {
-                        self.set_state_at(slot, first as u64);
-                        self.set_state_at(slot + 4, end as u64);
-                    }
-                    None => self.skip(instr.sbx()),
+                if self.is_heap_list(self.stack[slot + 1]) {
+                    self.set_state_at(slot, 0);
+                } else {
+                    self.skip(instr.sbx());
                 }
             }
             Op::ForList => {
-                if !self.list_next(a, instr.x == 1, true) {
+                if !self.list_next(a, instr.x == 1) {
                     self.skip(instr.sbx());
                 }
             }
             Op::ForListNext => {
-                if self.list_next(a, instr.x == 1, false) {
+                if self.list_next(a, instr.x == 1) {
                     if self.fuel == 0 {
                         return Err(self.step_limit_exceeded());
                     }
@@ -665,14 +661,10 @@ impl Vm {
     }
 
     /// Advance the inlined list loop whose state starts at the register that operand `state`
-    /// names, the way `super::list_next` does. The element at the cursor is looked up in the
-    /// list the loop goes through, which the register after the first one holds.
-    fn list_next(&mut self, state: u16, with_index: bool, first: bool) -> bool {
+    /// names, the way `super::list_next` does.
+    fn list_next(&mut self, state: u16, with_index: bool) -> bool {
         let slot = self.register_slot(state);
-        let cursor = self.state_at(slot);
-        if cursor == self.state_at(slot + 4) {
-            return false;
-        }
+        let position = self.state_at(slot) as usize;
 
         let element = {
             let heap = self.heap.borrow();
@@ -680,24 +672,19 @@ impl Vm {
                 .as_list_pointer()
                 .and_then(|pointer| pointer.reify(&heap).as_list())
                 .expect("a list loop goes through a list");
-            let position =
-                (cursor as usize).wrapping_sub(items.as_ptr().addr()) / size_of::<Value>();
 
-            *items
-                .get(position)
-                .expect("the cursor of a list loop is at an element of the list")
+            let Some(&element) = items.get(position) else {
+                return false;
+            };
+
+            element
         };
 
         self.stack[slot + 2] = element;
         if with_index {
-            let index = match (first, self.stack[slot + 3]) {
-                (true, _) => 0.0,
-                (false, Value::Number(index)) => index + 1.0,
-                _ => unreachable!("a list loop counts its elements in a number"),
-            };
-            self.stack[slot + 3] = Value::Number(index);
+            self.stack[slot + 3] = Value::Number(position as f64);
         }
-        self.set_state_at(slot, cursor + size_of::<Value>() as u64);
+        self.set_state_at(slot, position as u64 + 1);
 
         true
     }

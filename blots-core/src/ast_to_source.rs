@@ -74,7 +74,8 @@ pub fn expr_to_source(spanned_expr: &SpannedExpr) -> String {
         }
         Expr::Lambda { args, body, .. } => {
             let args_str: Vec<String> = args.iter().map(lambda_arg_to_source).collect();
-            format!("({}) => {}", args_str.join(", "), expr_to_source(body))
+            let body_str = wrap_if(expr_to_source(body), needs_parens_in_lambda_body(body));
+            format!("({}) => {}", args_str.join(", "), body_str)
         }
         Expr::Conditional {
             condition,
@@ -117,38 +118,35 @@ pub fn expr_to_source(spanned_expr: &SpannedExpr) -> String {
         Expr::Output { expr } => format!("output {}", expr_to_source(expr)),
         Expr::Call { func, args } => {
             let args_str: Vec<String> = args.iter().map(expr_to_source).collect();
-            let func_str = match &func.node {
-                // Wrap lambdas in parentheses when used in call position
-                Expr::Lambda { .. } => format!("({})", expr_to_source(func)),
-                _ => expr_to_source(func),
-            };
+            let func_str = wrap_if(expr_to_source(func), needs_parens_in_postfix(func));
             format!("{}({})", func_str, args_str.join(", "))
         }
         Expr::Access { expr, index } => {
-            format!("{}[{}]", expr_to_source(expr), expr_to_source(index))
+            let target_str = wrap_if(expr_to_source(expr), needs_parens_in_postfix(expr));
+            format!("{}[{}]", target_str, expr_to_source(index))
         }
-        Expr::DotAccess { expr, field } => format!("{}.{}", expr_to_source(expr), field),
+        Expr::DotAccess { expr, field } => {
+            let target_str = wrap_if(expr_to_source(expr), needs_parens_in_postfix(expr));
+            format!("{}.{}", target_str, field)
+        }
         Expr::BinaryOp { op, left, right } => {
             let op_str = binary_op_to_source(op);
-            let left_str = if needs_parens_in_binop(op, left, true) {
-                format!("({})", expr_to_source(left))
-            } else {
-                expr_to_source(left)
-            };
-            let right_str = if needs_parens_in_binop(op, right, false) {
-                format!("({})", expr_to_source(right))
-            } else {
-                expr_to_source(right)
-            };
+            let left_str = wrap_if(expr_to_source(left), needs_parens_in_binop(op, left, true));
+            let right_str = wrap_if(
+                expr_to_source(right),
+                needs_parens_in_binop(op, right, false),
+            );
             format!("{} {} {}", left_str, op_str, right_str)
         }
         Expr::UnaryOp { op, expr } => {
             let op_str = unary_op_to_source(op);
-            format!("{}{}", op_str, expr_to_source(expr))
+            let inner_str = wrap_if(expr_to_source(expr), needs_parens_in_unary(expr));
+            format!("{}{}", op_str, inner_str)
         }
         Expr::PostfixOp { op, expr } => {
             let op_str = postfix_op_to_source(op);
-            format!("{}{}", expr_to_source(expr), op_str)
+            let inner_str = wrap_if(expr_to_source(expr), needs_parens_in_postfix(expr));
+            format!("{}{}", inner_str, op_str)
         }
         Expr::Spread(expr) => format!("...{}", expr_to_source(expr)),
     }
@@ -212,12 +210,83 @@ fn binary_op_to_source(op: &BinaryOp) -> &'static str {
     }
 }
 
+fn wrap_if(text: String, parens: bool) -> String {
+    if parens { format!("({text})") } else { text }
+}
+
+fn is_pipeline_op(op: &BinaryOp) -> bool {
+    matches!(op, BinaryOp::Via | BinaryOp::Into | BinaryOp::Where)
+}
+
+/// Whether printing `expr` without parentheses leaves an open-ended form (`if`/`then`/`else`,
+/// assignment, output, or lambda) whose tail would swallow a following `parent_op`.
+fn ends_with_open_expr(expr: &SpannedExpr, parent_op: &BinaryOp) -> bool {
+    match &expr.node {
+        Expr::Conditional { .. } | Expr::Assignment { .. } | Expr::Output { .. } => true,
+        Expr::Lambda { body, .. } => {
+            !is_pipeline_op(parent_op)
+                || (!needs_parens_in_lambda_body(body) && ends_with_open_expr(body, parent_op))
+        }
+        Expr::BinaryOp { op, right, .. } => {
+            !needs_parens_in_binop(op, right, false) && ends_with_open_expr(right, parent_op)
+        }
+        Expr::UnaryOp { expr, .. } => {
+            !needs_parens_in_unary(expr) && ends_with_open_expr(expr, parent_op)
+        }
+        _ => false,
+    }
+}
+
+/// Check if a lambda body needs parentheses because `lambda_expression` ends before `via`,
+/// `into`, and `where`.
+pub(crate) fn needs_parens_in_lambda_body(body: &SpannedExpr) -> bool {
+    match &body.node {
+        Expr::BinaryOp { op, .. } if is_pipeline_op(op) => true,
+        Expr::BinaryOp { op, left, right } => {
+            (!needs_parens_in_binop(op, left, true) && needs_parens_in_lambda_body(left))
+                || (!needs_parens_in_binop(op, right, false) && needs_parens_in_lambda_body(right))
+        }
+        Expr::UnaryOp { expr, .. } => {
+            !needs_parens_in_unary(expr) && needs_parens_in_lambda_body(expr)
+        }
+        _ => false,
+    }
+}
+
+/// Check if an operand needs parentheses inside a unary prefix expression.
+pub(crate) fn needs_parens_in_unary(child_expr: &SpannedExpr) -> bool {
+    matches!(
+        child_expr.node,
+        Expr::BinaryOp { .. } | Expr::Spread(_) | Expr::Output { .. }
+    )
+}
+
+/// Check if a target expression needs parentheses before a postfix operator
+/// (factorial, call, indexing, or dot access).
+pub(crate) fn needs_parens_in_postfix(target_expr: &SpannedExpr) -> bool {
+    match &target_expr.node {
+        Expr::BinaryOp { .. }
+        | Expr::UnaryOp { .. }
+        | Expr::Conditional { .. }
+        | Expr::Lambda { .. }
+        | Expr::Assignment { .. }
+        | Expr::Spread(_)
+        | Expr::Output { .. } => true,
+        Expr::Number(n) => n.is_sign_negative(),
+        _ => false,
+    }
+}
+
 /// Check if a child expression needs parentheses when used in a binary operation
 pub fn needs_parens_in_binop(
     parent_op: &BinaryOp,
     child_expr: &SpannedExpr,
     is_left: bool,
 ) -> bool {
+    if is_left && ends_with_open_expr(child_expr, parent_op) {
+        return true;
+    }
+
     match &child_expr.node {
         Expr::BinaryOp { op: child_op, .. } => {
             let (parent_prec, parent_assoc) = operator_info(parent_op);
@@ -228,22 +297,12 @@ pub fn needs_parens_in_binop(
                 return true;
             }
 
-            // For same precedence, need parentheses on right side for:
-            // - Right-associative operators (e.g., power)
-            // - Non-associative operators (subtraction, division)
-            if child_prec == parent_prec && !is_left {
-                match parent_assoc {
-                    Assoc::Right => return true,
-                    Assoc::Left => {
-                        // For left-associative operators, right side needs parens for non-associative ones
-                        if matches!(
-                            parent_op,
-                            BinaryOp::Subtract | BinaryOp::Divide | BinaryOp::Modulo
-                        ) {
-                            return true;
-                        }
-                    }
-                }
+            // Preserve grouping when both operators share a precedence level
+            if child_prec == parent_prec {
+                return match parent_assoc {
+                    Assoc::Left => !is_left,
+                    Assoc::Right => is_left,
+                };
             }
 
             false
@@ -320,11 +379,11 @@ pub fn expr_to_source_with_scope(
             for arg in args {
                 filtered_scope.shift_remove(arg.get_name().as_str());
             }
-            format!(
-                "({}) => {}",
-                args_str.join(", "),
-                expr_to_source_with_scope(body, &filtered_scope)
-            )
+            let body_str = wrap_if(
+                expr_to_source_with_scope(body, &filtered_scope),
+                needs_parens_in_lambda_body(body),
+            );
+            format!("({}) => {}", args_str.join(", "), body_str)
         }
         Expr::Conditional {
             condition,
@@ -369,29 +428,31 @@ pub fn expr_to_source_with_scope(
         }
         Expr::BinaryOp { op, left, right } => {
             let op_str = binary_op_to_source(op);
-            let left_str = if needs_parens_in_binop(op, left, true) {
-                format!("({})", expr_to_source_with_scope(left, scope))
-            } else {
-                expr_to_source_with_scope(left, scope)
-            };
-            let right_str = if needs_parens_in_binop(op, right, false) {
-                format!("({})", expr_to_source_with_scope(right, scope))
-            } else {
-                expr_to_source_with_scope(right, scope)
-            };
+            let left_str = wrap_if(
+                expr_to_source_with_scope(left, scope),
+                needs_parens_in_binop(op, left, true),
+            );
+            let right_str = wrap_if(
+                expr_to_source_with_scope(right, scope),
+                needs_parens_in_binop(op, right, false),
+            );
             format!("{} {} {}", left_str, op_str, right_str)
         }
         Expr::UnaryOp { op, expr } => {
-            let op_str = match op {
-                UnaryOp::Negate => "-",
-                UnaryOp::Not => "!",
-                UnaryOp::Invert => "~",
-            };
-            format!("{}{}", op_str, expr_to_source_with_scope(expr, scope))
+            let op_str = unary_op_to_source(op);
+            let inner_str = wrap_if(
+                expr_to_source_with_scope(expr, scope),
+                needs_parens_in_unary(expr),
+            );
+            format!("{}{}", op_str, inner_str)
         }
         Expr::PostfixOp { op, expr } => {
             let op_str = postfix_op_to_source(op);
-            format!("{}{}", expr_to_source_with_scope(expr, scope), op_str)
+            let inner_str = wrap_if(
+                expr_to_source_with_scope(expr, scope),
+                needs_parens_in_postfix(expr),
+            );
+            format!("{}{}", inner_str, op_str)
         }
         Expr::Spread(expr) => format!("...{}", expr_to_source_with_scope(expr, scope)),
         Expr::Assignment { ident, value } => {
@@ -405,24 +466,25 @@ pub fn expr_to_source_with_scope(
                 .iter()
                 .map(|e| expr_to_source_with_scope(e, scope))
                 .collect();
-            let func_str = match &func.node {
-                // Wrap lambdas in parentheses when used in call position
-                Expr::Lambda { .. } => {
-                    format!("({})", expr_to_source_with_scope(func, scope))
-                }
-                _ => expr_to_source_with_scope(func, scope),
-            };
+            let func_str = wrap_if(
+                expr_to_source_with_scope(func, scope),
+                needs_parens_in_postfix(func),
+            );
             format!("{}({})", func_str, args_str.join(", "))
         }
         Expr::Access { expr, index } => {
-            format!(
-                "{}[{}]",
+            let target_str = wrap_if(
                 expr_to_source_with_scope(expr, scope),
-                expr_to_source_with_scope(index, scope)
-            )
+                needs_parens_in_postfix(expr),
+            );
+            format!("{}[{}]", target_str, expr_to_source_with_scope(index, scope))
         }
         Expr::DotAccess { expr, field } => {
-            format!("{}.{}", expr_to_source_with_scope(expr, scope), field)
+            let target_str = wrap_if(
+                expr_to_source_with_scope(expr, scope),
+                needs_parens_in_postfix(expr),
+            );
+            format!("{}.{}", target_str, field)
         }
     }
 }

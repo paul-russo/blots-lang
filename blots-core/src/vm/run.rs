@@ -994,13 +994,23 @@ pub(super) unsafe fn execute(vm: &mut Vm) -> Result<Value, RuntimeError> {
                     next!(1);
                 }
                 Op::ForList => {
-                    if list_next(reg!(instr.a), instr.x == 1, true) {
+                    let state = reg!(instr.a);
+
+                    if let Value::List(pointer) = &*state.add(1)
+                        && let Some(HeapValue::List(items)) = heap_value!(pointer)
+                        && list_next(state, items, instr.x == 1)
+                    {
                         next!(1);
                     }
                     jump!(ip);
                 }
                 Op::ForListNext => {
-                    if list_next(reg!(instr.a), instr.x == 1, false) {
+                    let state = reg!(instr.a);
+
+                    if let Value::List(pointer) = &*state.add(1)
+                        && let Some(HeapValue::List(items)) = heap_value!(pointer)
+                        && list_next(state, items, instr.x == 1)
+                    {
                         tick!();
                         jump!(ip);
                     }
@@ -1243,22 +1253,18 @@ pub(super) unsafe fn execute(vm: &mut Vm) -> Result<Value, RuntimeError> {
                 Op::IterPrep => {
                     publish!();
                     let state = reg!(instr.a);
-                    let (first, end) = done!((*vm).iter_bounds(*state.add(1)));
+                    done!((*vm).check_iter_list(*state.add(1)));
 
-                    set_state(state, first as u64);
-                    set_state(state.add(4), end as u64);
+                    set_state(state, 0);
                     next!(1);
                 }
                 Op::IterList => {
                     let state = reg!(instr.a);
 
                     if let Value::List(pointer) = &*state.add(1)
-                        && let Some(HeapValue::List(items)) = heap_value!(pointer)
+                        && let Some(HeapValue::List(_)) = heap_value!(pointer)
                     {
-                        let (first, end) = items.bounds();
-
-                        set_state(state, first as u64);
-                        set_state(state.add(4), end as u64);
+                        set_state(state, 0);
                         next!(1);
                     }
 
