@@ -92,13 +92,6 @@ impl List {
         unsafe { std::slice::from_raw_parts(self.start, self.len) }
     }
 
-    /// Where the elements of the list are: the first one and the end of the last one. The
-    /// addresses are derived from the buffer's own pointer, as `start` is, so they stay good
-    /// for reading the elements after a pass rewrites them in place.
-    pub(crate) fn bounds(&self) -> (*const Value, *const Value) {
-        (self.start, self.start.wrapping_add(self.len))
-    }
-
     /// The elements of the list at the positions in `range`, which have to exist. The result
     /// shares the elements with the list.
     pub fn slice(&self, range: Range<usize>) -> List {

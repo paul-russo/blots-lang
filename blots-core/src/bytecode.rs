@@ -313,18 +313,18 @@ opcodes! {
     /// value and falls through when the range is exhausted.
     ForRangeNext,
     /// Start an inlined iteration over the list `R[a+1]`: checks the call depth and that the
-    /// value is a list, then points the cursor `R[a]` at its first element and `R[a+4]` past
-    /// its last one (both are raw addresses, never visible to the program).
+    /// value is a list, then sets the element position `R[a]` to `0` (never visible to the
+    /// program).
     IterPrep,
     /// Start an inlined iteration over `R[a+1]` when that is a list, the way `IterPrep` does
     /// but at any call depth: an operator that goes through a list calls nothing before the
     /// function it was given. `pc += sbx` when `R[a+1]` is anything else.
     IterList,
-    /// List iteration entry: `if R[a] == R[a+4] { pc += sbx } else { R[a+2] = *R[a]; R[a+3] =
-    /// 0 (only when x == 1); R[a] += 1 }`.
+    /// List iteration entry: `if R[a] >= len(R[a+1]) { pc += sbx } else { R[a+2] = R[a+1][R[a]];
+    /// R[a+3] = R[a] (only when x == 1); R[a] += 1 }`.
     ForList,
-    /// List iteration back-edge: `if R[a] != R[a+4] { R[a+2] = *R[a]; R[a+3] += 1 (only when
-    /// x == 1); R[a] += 1; pc += sbx }`.
+    /// List iteration back-edge: `if R[a] < len(R[a+1]) { R[a+2] = R[a+1][R[a]]; R[a+3] = R[a]
+    /// (only when x == 1); R[a] += 1; pc += sbx }`.
     ForListNext,
     /// Start an inlined iteration over the entries of `R[a+1]`, in place of a call of
     /// `keys`, `values` or `entries` whose list a loop would go through: checks the call

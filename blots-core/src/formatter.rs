@@ -1,5 +1,8 @@
 use crate::ast::{BinaryOp, Commented, Expr, RecordEntry, RecordKey, SpannedExpr};
-use crate::ast_to_source::{expr_to_source, format_record_key, needs_parens_in_binop};
+use crate::ast_to_source::{
+    expr_to_source, format_record_key, needs_parens_in_binop, needs_parens_in_lambda_body,
+    needs_parens_in_postfix,
+};
 use crate::values::LambdaArg;
 
 const DEFAULT_MAX_COLUMNS: usize = 80;
@@ -57,12 +60,20 @@ fn format_single_line(expr: &SpannedExpr) -> String {
             } else {
                 format!("({})", args_str.join(", "))
             };
-            format!("{} => {}", args_part, format_single_line(body))
+            let body_str = format_single_line(body);
+            let body_str = if needs_parens_in_lambda_body(body) {
+                format!("({})", body_str)
+            } else {
+                body_str
+            };
+            format!("{} => {}", args_part, body_str)
         }
         Expr::Call { func, args } => {
-            let func_str = match &func.node {
-                Expr::Lambda { .. } => format!("({})", format_single_line(func)),
-                _ => format_single_line(func),
+            let func_str = format_single_line(func);
+            let func_str = if needs_parens_in_postfix(func) {
+                format!("({})", func_str)
+            } else {
+                func_str
             };
             let args_str: Vec<String> = args.iter().map(format_single_line).collect();
             format!("{}({})", func_str, args_str.join(", "))
@@ -284,8 +295,15 @@ fn format_lambda(args: &[LambdaArg], body: &SpannedExpr, max_cols: usize, indent
         return format!("{} {}", args_part, body_formatted);
     }
 
+    let wrap_body = needs_parens_in_lambda_body(body);
+
     // Try single-line first for other body types
     let single_line_body = format_expr_impl(body, max_cols, indent);
+    let single_line_body = if wrap_body {
+        format!("({})", single_line_body)
+    } else {
+        single_line_body
+    };
     let single_line = format!("{} {}", args_part, single_line_body);
 
     // Check only if it's actually single-line and fits
@@ -295,11 +313,17 @@ fn format_lambda(args: &[LambdaArg], body: &SpannedExpr, max_cols: usize, indent
 
     // Otherwise, put body on next line with increased indentation
     let body_indent = indent + INDENT_SIZE;
+    let multiline_body = format_expr_impl(body, max_cols, body_indent);
+    let multiline_body = if wrap_body {
+        format!("({})", multiline_body)
+    } else {
+        multiline_body
+    };
     format!(
         "{}\n{}{}",
         args_part,
         make_indent(body_indent),
-        format_expr_impl(body, max_cols, body_indent)
+        multiline_body
     )
 }
 
@@ -360,9 +384,9 @@ fn format_conditional_multiline(
         {
             let else_if_part =
                 format_conditional_multiline(else_cond, else_then, else_else, max_cols, indent);
+            // The grammar requires horizontal whitespace directly after `if` (not a newline).
             format!(
-                "if\n{}{}\n{}then\n{}{}\n{}else {}",
-                make_indent(inner_indent),
+                "if {}\n{}then\n{}{}\n{}else {}",
                 format_expr_impl(condition, max_cols, inner_indent),
                 make_indent(indent),
                 make_indent(inner_indent),
@@ -372,8 +396,7 @@ fn format_conditional_multiline(
             )
         } else {
             format!(
-                "if\n{}{}\n{}then\n{}{}\n{}else\n{}{}",
-                make_indent(inner_indent),
+                "if {}\n{}then\n{}{}\n{}else\n{}{}",
                 format_expr_impl(condition, max_cols, inner_indent),
                 make_indent(indent),
                 make_indent(inner_indent),
@@ -393,9 +416,11 @@ fn format_call_multiline(
     max_cols: usize,
     indent: usize,
 ) -> String {
-    let func_str = match &func.node {
-        Expr::Lambda { .. } => format!("({})", format_expr_impl(func, max_cols, indent)),
-        _ => format_expr_impl(func, max_cols, indent),
+    let func_str = format_expr_impl(func, max_cols, indent);
+    let func_str = if needs_parens_in_postfix(func) {
+        format!("({})", func_str)
+    } else {
+        func_str
     };
 
     if args.is_empty() {

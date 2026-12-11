@@ -36,6 +36,7 @@ use crate::{
         StringPointer,
     },
     intern::{Symbol, inputs_symbol},
+    list::List,
     record::{Record, RecordBuilder},
     text::Text,
     values::{CapturedScope, LambdaArg, LambdaDef, Value},
@@ -348,32 +349,29 @@ unsafe fn range_next(slot: *mut Value, with_index: bool) -> bool {
     true
 }
 
-/// Advance the inlined list loop whose state starts at `slot` (see `Op::IterPrep`): when the
-/// list has another element, store it (and its index, if the loop wants one; `first` says
-/// whether this is the first element) and report `true`.
+/// Advance the inlined list loop over `items` whose state starts at `slot` (see
+/// `Op::IterPrep`): when the list has another element, store it (and its position, if the loop
+/// wants one) and report `true`.
+///
+/// The loop keeps the element index rather than a raw address so iteration stays within strict
+/// provenance and does not pack pointer bits into `f64`.
 ///
 /// # Safety
-/// `slot` must point to loop state registers set up by `Op::IterPrep`, and the list they
-/// point into must be alive.
+/// `slot` must point to loop state registers set up by `Op::IterPrep` or `Op::IterList`.
 #[inline(always)]
-unsafe fn list_next(slot: *mut Value, with_index: bool, first: bool) -> bool {
-    // SAFETY: guaranteed by the caller.
+unsafe fn list_next(slot: *mut Value, items: &List, with_index: bool) -> bool {
+    // SAFETY: guaranteed by the caller, and `position < items.len()` is checked right below.
     unsafe {
-        let cursor = state(slot) as *const Value;
-        if cursor as u64 == state(slot.add(4)) {
+        let position = state(slot) as usize;
+        if position >= items.len() {
             return false;
         }
 
-        load_value(slot.add(2), cursor);
+        load_value(slot.add(2), items.as_slice().as_ptr().add(position));
         if with_index {
-            let index = if first {
-                0.0
-            } else {
-                number_in(slot.add(3)) + 1.0
-            };
-            slot.add(3).write(Value::Number(index));
+            slot.add(3).write(Value::Number(position as f64));
         }
-        update_state(slot, cursor.add(1) as u64);
+        update_state(slot, position as u64 + 1);
     }
 
     true
@@ -3001,9 +2999,9 @@ impl Vm {
     }
 
     /// Check that an inlined iteration over `list` may start, the way the built-in it replaces
-    /// would, and locate the elements: the first one and the end of the last one.
+    /// would (see `Op::IterPrep`).
     #[inline(never)]
-    fn iter_bounds(&self, list: Value) -> Result<(*const Value, *const Value), RuntimeError> {
+    fn check_iter_list(&self, list: Value) -> Result<(), RuntimeError> {
         if self.top().depth() > MAX_CALL_DEPTH {
             return Err(RuntimeError::new(format!(
                 "maximum call depth of {} exceeded",
@@ -3013,24 +3011,20 @@ impl Vm {
 
         let pointer = list.as_list_pointer()?;
         let heap = self.heap.borrow();
+        pointer.reify(&heap).as_list()?;
 
-        Ok(pointer.reify(&heap).as_list()?.bounds())
+        Ok(())
     }
 
-    /// Where the elements of `value` are, when it is a list: the first one and the end of
-    /// the last one.
-    fn list_bounds(&self, value: Value) -> Option<(*const Value, *const Value)> {
+    /// Whether `value` points to a list in the heap.
+    fn is_heap_list(&self, value: Value) -> bool {
         let Value::List(pointer) = value else {
-            return None;
+            return false;
         };
 
         let heap = self.heap.borrow();
 
-        pointer
-            .reify(&heap)
-            .as_list()
-            .ok()
-            .map(|items| items.bounds())
+        pointer.reify(&heap).as_list().is_ok()
     }
 
     /// Check the call depth the way the call of `typeof` that a test of the type of a value

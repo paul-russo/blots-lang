@@ -84,7 +84,7 @@ unsafe impl GlobalAlloc for Allocator {
         }
 
         if was_pooled && is_pooled && pool::same_block(layout.size(), new_size) {
-            return block;
+            return pool::restore(block);
         }
 
         let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
@@ -127,6 +127,7 @@ mod pool {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
     use std::ptr;
+    use std::sync::atomic::{AtomicPtr, Ordering};
 
     /// Block sizes are multiples of this, and blocks are aligned to it.
     pub const GRANULE: usize = 16;
@@ -143,10 +144,74 @@ mod pool {
 
     const MAX_CHUNK: usize = 4 << 20;
 
+    /// Header placed at the front of each chunk so a pointer returned by a caller — whose
+    /// provenance may have been narrowed to a smaller layout within its size class — can
+    /// recover the chunk's full provenance on reuse or in-place growth. Chunks are never
+    /// freed, so published headers stay valid and immutable forever.
+    struct Chunk {
+        base: *mut u8,
+        len: usize,
+        next: *mut Chunk,
+    }
+
+    const CHUNK_HEADER: usize = size_of::<Chunk>().next_multiple_of(GRANULE);
+
+    const _: () = assert!(align_of::<Chunk>() <= GRANULE);
+
+    static CHUNKS: AtomicPtr<Chunk> = AtomicPtr::new(ptr::null_mut());
+
+    /// # Safety
+    /// `chunk` must be the start of a newly allocated, unshared block of `len` bytes aligned
+    /// to [`GRANULE`], with `len >= CHUNK_HEADER`, that is never returned to the system.
+    unsafe fn register_chunk(chunk: *mut u8, len: usize) {
+        let node = chunk.cast::<Chunk>();
+        let mut head = CHUNKS.load(Ordering::Relaxed);
+
+        loop {
+            // SAFETY: `node` is aligned, valid for writes, and not yet published.
+            unsafe {
+                node.write(Chunk {
+                    base: chunk,
+                    len,
+                    next: head,
+                });
+            }
+
+            match CHUNKS.compare_exchange_weak(head, node, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(current) => head = current,
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restore_from_chunks(block: *mut u8) -> *mut u8 {
+        let addr = block.addr();
+        let mut node = CHUNKS.load(Ordering::Acquire);
+
+        while !node.is_null() {
+            // SAFETY: every published header is initialized, aligned, immutable, and live for
+            // the remainder of the process.
+            let chunk = unsafe { node.read() };
+            if addr.wrapping_sub(chunk.base.addr()) < chunk.len {
+                return chunk.base.with_addr(addr);
+            }
+
+            node = chunk.next;
+        }
+
+        debug_assert!(false, "pooled block does not belong to any allocated chunk");
+        block
+    }
+
     struct Pools {
         /// For each size class, the block that was freed last. The first word of a free block
         /// holds the address of the one freed before it.
         free: [Cell<*mut u8>; CLASSES],
+
+        /// Base pointer of the current chunk with the full provenance returned by the system.
+        chunk_base: Cell<*mut u8>,
 
         /// The part of the current chunk that has not been handed out.
         fresh: Cell<*mut u8>,
@@ -161,6 +226,7 @@ mod pool {
         static POOLS: Pools = const {
             Pools {
                 free: [const { Cell::new(ptr::null_mut()) }; CLASSES],
+                chunk_base: Cell::new(ptr::null_mut()),
                 fresh: Cell::new(ptr::null_mut()),
                 fresh_end: Cell::new(ptr::null_mut()),
                 next_chunk: Cell::new(FIRST_CHUNK),
@@ -210,6 +276,13 @@ mod pool {
         })
     }
 
+    /// Recover the owning chunk's full provenance for a pointer previously returned by
+    /// [`alloc`].
+    #[inline(always)]
+    pub fn restore(block: *mut u8) -> *mut u8 {
+        POOLS.with(|pools| pools.restore(block))
+    }
+
     /// # Safety
     /// `block` must have come from [`alloc`] with a size of the same class as `size`, and
     /// must not be used again. It may be returned on another thread than the one it came
@@ -221,14 +294,36 @@ mod pool {
                 return;
             };
 
-            // SAFETY: the block is at least a granule long and aligned to one, so there is
-            // room for an address in it, and nothing else uses it any more.
-            unsafe { block.cast::<*mut u8>().write(head.get()) };
-            head.set(block);
+            let restored = pools.restore(block);
+            let link = if size >= size_of::<*mut u8>() {
+                block
+            } else {
+                restored
+            };
+
+            // SAFETY: the block is at least a granule long and aligned to one, and nothing
+            // else uses it any more. Writing the link through `block` when the caller's
+            // layout already covers a pointer avoids invalidating a `Box` parameter's weak
+            // Stacked Borrows protector during drop before its caller returns, while storing
+            // the restored pointer recovers the chunk's full provenance for subsequent reuse.
+            unsafe { link.cast::<*mut u8>().write(head.get()) };
+            head.set(restored);
         })
     }
 
     impl Pools {
+        #[inline(always)]
+        fn restore(&self, block: *mut u8) -> *mut u8 {
+            let addr = block.addr();
+            let base = self.chunk_base.get();
+            let len = self.fresh_end.get().addr().wrapping_sub(base.addr());
+            if addr.wrapping_sub(base.addr()) < len {
+                return base.with_addr(addr);
+            }
+
+            restore_from_chunks(block)
+        }
+
         /// Cut a block of `bytes` bytes, a multiple of the granule, from the current chunk.
         #[inline(always)]
         fn cut(&self, bytes: usize) -> *mut u8 {
@@ -246,7 +341,10 @@ mod pool {
         #[inline(never)]
         fn cut_from_new_chunk(&self, bytes: usize) -> *mut u8 {
             let size = self.next_chunk.get();
-            if bytes > size {
+            let Some(used) = CHUNK_HEADER.checked_add(bytes) else {
+                return ptr::null_mut();
+            };
+            if used > size {
                 return ptr::null_mut();
             }
 
@@ -262,6 +360,10 @@ mod pool {
 
             huge_pages::suggest(chunk, size);
 
+            // SAFETY: `chunk` is newly allocated with length `size >= CHUNK_HEADER` and
+            // alignment `GRANULE`, and chunks are never given back to the system.
+            unsafe { register_chunk(chunk, size) };
+
             // What is left of the old chunk is too short for this block, but it is a whole
             // number of granules: a block of a smaller size, unless it is empty.
             let rest = self.fresh.get();
@@ -274,10 +376,11 @@ mod pool {
             }
 
             self.next_chunk.set((size * 2).min(MAX_CHUNK));
-            self.fresh.set(chunk.wrapping_add(bytes));
+            self.chunk_base.set(chunk);
+            self.fresh.set(chunk.wrapping_add(used));
             self.fresh_end.set(chunk.wrapping_add(size));
 
-            chunk
+            chunk.wrapping_add(CHUNK_HEADER)
         }
     }
 }
@@ -553,6 +656,71 @@ mod tests {
             assert_ne!(moved, block);
 
             Allocator.dealloc(moved, Layout::from_size_align(33, 1).unwrap());
+        }
+    }
+
+    #[test]
+    fn reusing_a_block_for_a_larger_size_restores_provenance() {
+        struct SendPtr(*mut u8);
+
+        // SAFETY: ownership of the unaliased allocation moves across threads once.
+        unsafe impl Send for SendPtr {}
+
+        let small = Layout::from_size_align(56, 8).unwrap();
+        let full = Layout::from_size_align(64, 8).unwrap();
+
+        // Same-thread reuse after retagging down to 56 bytes inside a 64-byte slot.
+        unsafe {
+            let raw = Allocator.alloc(small);
+            let narrowed: *mut u8 = (&mut *raw.cast::<[u8; 56]>()).as_mut_ptr();
+            narrowed.write_bytes(0xAA, 56);
+            Allocator.dealloc(narrowed, small);
+
+            let reused = Allocator.alloc(full);
+            assert_eq!(reused.addr(), raw.addr());
+            reused.write_bytes(0xBB, 64);
+            assert_eq!(reused.add(63).read(), 0xBB);
+            Allocator.dealloc(reused, full);
+        }
+
+        // Cross-thread reuse exercises the global chunk list fallback.
+        unsafe {
+            let raw = Allocator.alloc(small);
+            let narrowed: *mut u8 = (&mut *raw.cast::<[u8; 56]>()).as_mut_ptr();
+            narrowed.write_bytes(0xCC, 56);
+            let sent = SendPtr(narrowed);
+
+            std::thread::spawn(move || {
+                let ptr = sent;
+                Allocator.dealloc(ptr.0, small);
+
+                let reused = Allocator.alloc(full);
+                reused.write_bytes(0xDD, 64);
+                assert_eq!(reused.add(63).read(), 0xDD);
+                Allocator.dealloc(reused, full);
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn growing_a_retagged_block_within_its_class_restores_provenance() {
+        let small = Layout::from_size_align(40, 8).unwrap();
+        let full = Layout::from_size_align(48, 8).unwrap();
+
+        unsafe {
+            let raw = Allocator.alloc(small);
+            let narrowed: *mut u8 = (&mut *raw.cast::<[u8; 40]>()).as_mut_ptr();
+            narrowed.write_bytes(0x5A, 40);
+
+            let grown = Allocator.realloc(narrowed, small, full.size());
+            assert_eq!(grown.addr(), raw.addr());
+            assert_eq!(grown.add(39).read(), 0x5A);
+            grown.add(40).write_bytes(0xA5, 8);
+            assert_eq!(grown.add(47).read(), 0xA5);
+
+            Allocator.dealloc(grown, full);
         }
     }
 }
