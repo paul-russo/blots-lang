@@ -24,6 +24,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Main-thread stack size on Windows (8 MiB), matching the default on Linux and macOS.
+/// Windows defaults to 1 MiB on MSVC and 2 MiB on GNU, which overflows when pest parses
+/// deeply nested expressions below `MAX_NESTING_DEPTH`.
+const WINDOWS_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=RUSTC_LINKER");
@@ -38,6 +43,14 @@ fn main() {
         && static_unwinder().is_some_and(|path| runs_on_any_glibc(&path))
     {
         println!("cargo:rustc-link-lib=static=gcc_eh");
+    }
+
+    if os == "windows" {
+        match libc.as_str() {
+            "msvc" => println!("cargo:rustc-link-arg-bin=blots=/STACK:{WINDOWS_STACK_SIZE}"),
+            "gnu" => println!("cargo:rustc-link-arg-bin=blots=-Wl,--stack,{WINDOWS_STACK_SIZE}"),
+            _ => {}
+        }
     }
 
     if has_native_thread_locals(&os, &vendor, &libc) {

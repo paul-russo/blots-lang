@@ -40,6 +40,74 @@ static ALLOCATOR: allocator::Allocator = allocator::Allocator;
 
 static ARGS: LazyLock<Args> = LazyLock::new(Args::from_env);
 
+/// Strip leading Unicode byte order marks (UTF-8 BOMs). Windows PowerShell 5.1 writes
+/// a BOM by default for `-Encoding utf8` and can prepend one or more BOMs when piping
+/// text under UTF-8 encoding settings.
+fn strip_leading_boms(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
+}
+
+/// Decode a UTF-16 byte stream (after its BOM) into a UTF-8 string.
+fn decode_utf16(bytes: &[u8], from_bytes: fn([u8; 2]) -> u16) -> io::Result<String> {
+    if bytes.len() % 2 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-16 (odd byte length)",
+        ));
+    }
+
+    let units = bytes
+        .chunks_exact(2)
+        .map(|chunk| from_bytes([chunk[0], chunk[1]]));
+
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("stream did not contain valid UTF-16: {}", e),
+            )
+        })
+}
+
+/// Decode raw CLI input bytes as UTF-16 when a UTF-16 BOM is present, or UTF-8 otherwise.
+/// Windows PowerShell 5.1 writes UTF-16LE with a BOM by default for `>` and `Out-File`.
+fn decode_text(bytes: Vec<u8>) -> io::Result<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, u16::from_le_bytes);
+    }
+
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, u16::from_be_bytes);
+    }
+
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Read a UTF-8 or BOM-marked UTF-16 file from disk.
+fn read_text_file(path: &str) -> io::Result<String> {
+    decode_text(fs::read(path)?)
+}
+
+/// Read UTF-8 or BOM-marked UTF-16 text from standard input.
+fn read_text_stdin() -> io::Result<String> {
+    let mut bytes = Vec::new();
+    io::stdin().read_to_end(&mut bytes)?;
+    decode_text(bytes)
+}
+
+/// Disable ANSI styling when stdout is not a terminal or `NO_COLOR` is set and non-empty.
+/// Without this, `yansi` probes `CONOUT$` on Windows and can write escape codes into pipes.
+fn configure_colors() -> bool {
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    if no_color || !io::stdout().is_terminal() {
+        yansi::disable();
+        return false;
+    }
+
+    true
+}
+
 /// Parse JSON string into an IndexMap of Values
 fn parse_json_inputs(
     json_str: &str,
@@ -47,6 +115,7 @@ fn parse_json_inputs(
     source: &str,
     unnamed_counter: &mut usize,
 ) -> Result<IndexMap<String, Value>, String> {
+    let json_str = strip_leading_boms(json_str);
     let inputs = json::read_inputs(json_str, &mut heap.borrow_mut())
         .map_err(|e| format!("[input error] Failed to parse JSON from {}: {}", source, e))?;
 
@@ -338,7 +407,7 @@ fn main() -> ! {
         let output_path = &ARGS.format[1];
 
         // Read input file
-        let source = match fs::read_to_string(input_path) {
+        let source = match read_text_file(input_path) {
             Ok(content) => content,
             Err(e) => {
                 eprintln!("Error reading input file '{}': {}", input_path, e);
@@ -347,7 +416,7 @@ fn main() -> ! {
         };
 
         // Parse the source
-        let pairs = match get_pairs(&source) {
+        let pairs = match get_pairs(strip_leading_boms(&source)) {
             Ok(pairs) => pairs,
             Err(e) => {
                 eprintln!("Parse error: {}", e);
@@ -419,6 +488,8 @@ fn main() -> ! {
         }
     }
 
+    let colors_enabled = configure_colors();
+
     // Save output path for REPL mode (before args is moved)
     let output_path = ARGS.output.clone();
 
@@ -449,12 +520,18 @@ fn main() -> ! {
     // First, read from stdin if available (piped inputs). The text is only needed until the
     // inputs are values of the heap, and is given back then: it can be as large as they are.
     if should_parse_piped_inputs {
-        let mut stdin_content = String::new();
-        let _ = io::stdin().read_to_string(&mut stdin_content);
+        let stdin_content = match read_text_stdin() {
+            Ok(content) => content,
+            Err(e) => {
+                eprintln!("[input error] Failed to read stdin: {}", e);
+                std::process::exit(1);
+            }
+        };
         stdin_consumed = true;
 
-        if !stdin_content.trim().is_empty() {
-            match parse_json_inputs(&stdin_content, &heap, "stdin", &mut unnamed_counter) {
+        let trimmed = strip_leading_boms(&stdin_content);
+        if !trimmed.trim().is_empty() {
+            match parse_json_inputs(trimmed, &heap, "stdin", &mut unnamed_counter) {
                 Ok(map) => inputs_map = map,
                 Err(e) => {
                     eprintln!("{}", e);
@@ -481,6 +558,12 @@ fn main() -> ! {
             }
             Err(e) => {
                 eprintln!("{}", e);
+                #[cfg(windows)]
+                if inputs_str.contains('{') && !inputs_str.contains('"') {
+                    eprintln!(
+                        r#"Hint: Windows PowerShell 5.1 strips double quotes from arguments passed to native commands. Escape them (e.g. '{{\"x\": 42}}'), pipe JSON through stdin, or use PowerShell 7.3+."#
+                    );
+                }
                 std::process::exit(1);
             }
         }
@@ -498,10 +581,17 @@ fn main() -> ! {
             std::process::exit(1);
         }
 
-        let mut content = String::new();
-        io::stdin().read_to_string(&mut content).unwrap();
+        let content = match read_text_stdin() {
+            Ok(content) => content,
+            Err(e) => {
+                eprintln!("[input error] Failed to read stdin: {}", e);
+                std::process::exit(1);
+            }
+        };
 
-        if let Err(e) = evaluate_source(&content, &heap, &bindings, &mut outputs) {
+        if let Err(e) =
+            evaluate_source(strip_leading_boms(&content), &heap, &bindings, &mut outputs)
+        {
             eprintln!("{}", e);
             std::process::exit(1);
         }
@@ -527,13 +617,15 @@ fn main() -> ! {
             path_or_source.clone()
         } else {
             // Treat as a file path
-            std::fs::read_to_string(path_or_source).unwrap_or_else(|e| {
+            read_text_file(path_or_source).unwrap_or_else(|e| {
                 eprintln!("Error reading file '{}': {}", path_or_source, e);
                 std::process::exit(1);
             })
         };
 
-        if let Err(e) = evaluate_source(&content, &heap, &bindings, &mut outputs) {
+        if let Err(e) =
+            evaluate_source(strip_leading_boms(&content), &heap, &bindings, &mut outputs)
+        {
             eprintln!("{}", e);
             std::process::exit(1);
         }
@@ -570,6 +662,11 @@ fn main() -> ! {
         eprintln!(
             "You can also pipe Blots code with --evaluate (-e). This can be combined with the -i flag:"
         );
+        #[cfg(windows)]
+        eprintln!(
+            "    'output result = inputs.x + inputs.y' | blots --evaluate -i '{{\"x\": 42, \"y\": \"hello\"}}'"
+        );
+        #[cfg(not(windows))]
         eprintln!(
             "    echo -e 'output result = inputs.x + inputs.y' | blots --evaluate -i '{{\"x\": 42, \"y\": \"hello\"}}'"
         );
@@ -583,8 +680,18 @@ fn main() -> ! {
     }
 
     // Initialize rustyline editor for command history
+    let mut editor_config = rustyline::Config::builder();
+    if colors_enabled {
+        // On Windows consoles where virtual terminal processing starts off, `yansi` caches
+        // its one-time enable result while `rustyline` restores the mode it saw when
+        // `readline` started. Probe `yansi` first so `rustyline` keeps colors enabled after
+        // `readline` returns and results do not print raw escape sequences.
+        let _ = yansi::is_enabled();
+    } else {
+        editor_config = editor_config.color_mode(rustyline::ColorMode::Disabled);
+    }
     let mut rl: Option<Editor<BlotsHighlighter, rustyline::history::DefaultHistory>> =
-        match Editor::with_config(rustyline::Config::builder().build()) {
+        match Editor::with_config(editor_config.build()) {
             Ok(mut editor) => {
                 // Set up syntax highlighting
                 let highlighter = BlotsHighlighter::new(Rc::clone(&bindings));
