@@ -52,6 +52,14 @@ const releaseDateFormatted = format(parseISO(releaseDate), "MMMM d, yyyy");
         <CopyBox
           code={`curl --proto '=https' --tlsv1.2 -LsSf https://github.com/paul-russo/blots-lang/releases/download/v${version}/blots-installer.sh | sh`}
         />
+        <p>
+          On Windows, you can install <span class="font-bold text-purple-700 dark:text-purple-400"
+            >Blots {version}</span
+          > from PowerShell by running the following command:
+        </p>
+        <CopyBox
+          code={`powershell -ExecutionPolicy Bypass -c "irm https://github.com/paul-russo/blots-lang/releases/download/v${version}/blots-installer.ps1 | iex"`}
+        />
       </div>
     </section>
 

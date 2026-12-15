@@ -10,6 +10,14 @@ Blots is a small, dynamic, functional, expression-oriented programming language 
 
 `brew install paul-russo/tap/blots`
 
+#### PowerShell (Windows)
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/paul-russo/blots-lang/releases/latest/download/blots-installer.ps1 | iex"
+```
+
+> **Windows PowerShell 5.1 note:** Windows PowerShell 5.1 strips unescaped double quotes from arguments passed to native commands. Either use PowerShell 7.3+ (where examples like `blots -i '{"x": 42}'` work as written), pipe JSON via stdin (`'{"x": 42}' | blots ...`), or escape quotes (`blots -i '{\"x\": 42}'`). For inline Blots code in Windows PowerShell 5.1, you can also use single-quoted Blots strings inside double quotes (`blots "output greeting = 'Hey'"`).
+
 ### Building from Source, Using `cargo`
 
 > If you don't have Rust installed, you can use [rustup](https://rustup.rs/) to install the latest stable version of Rust, including the `cargo` tool.

@@ -35,3 +35,63 @@ jobs:
 
       - name: Run tests
         run: just test-ci
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Build CLI
+        run: cargo build -p blots
+
+      - name: Run tests
+        run: cargo nextest run --profile ci --workspace --exclude blots-wasm
+
+      - name: Smoke test PowerShell 7
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $blots = '.\target\debug\blots.exe'
+          $out = & $blots -i '{"x": 10}' 'output r = inputs.x * 2'
+          if ($LASTEXITCODE -ne 0 -or $out.Trim() -ne '{"r":20.0}') {
+            throw "Unexpected -i output: $out (exit $LASTEXITCODE)"
+          }
+          $out = '{"x": 7}' | & $blots 'output r = inputs.x + 1'
+          if ($LASTEXITCODE -ne 0 -or $out.Trim() -ne '{"r":8.0}') {
+            throw "Unexpected piped output: $out (exit $LASTEXITCODE)"
+          }
+          & $blots --completions powershell | Out-String | Invoke-Expression
+
+      - name: Smoke test Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $blots = '.\target\debug\blots.exe'
+          $OutputEncoding = [System.Text.Encoding]::UTF8
+          $out = '{"x": 7}' | & $blots 'output r = inputs.x + 1'
+          if ($LASTEXITCODE -ne 0 -or $out.Trim() -ne '{"r":8.0}') {
+            throw "Unexpected UTF-8 BOM piped output: $out (exit $LASTEXITCODE)"
+          }
+          $utf16File = Join-Path $env:TEMP 'blots-smoke-utf16.blots'
+          'output r = 42' | Out-File -FilePath $utf16File
+          $out = & $blots $utf16File
+          if ($LASTEXITCODE -ne 0 -or $out.Trim() -ne '{"r":42.0}') {
+            throw "Unexpected UTF-16LE file output: $out (exit $LASTEXITCODE)"
+          }
+          $utf8BomFile = Join-Path $env:TEMP 'blots-smoke-utf8bom.blots'
+          'output r = 99' | Out-File -FilePath $utf8BomFile -Encoding utf8
+          $out = & $blots $utf8BomFile
+          if ($LASTEXITCODE -ne 0 -or $out.Trim() -ne '{"r":99.0}') {
+            throw "Unexpected UTF-8 BOM file output: $out (exit $LASTEXITCODE)"
+          }
+          & $blots --completions powershell | Out-String | Invoke-Expression
