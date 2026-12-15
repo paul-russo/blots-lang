@@ -392,3 +392,182 @@ fn test_piped_and_multiple_flags_inputs() {
     assert!(stdout.contains(r#""value_2":[7.0,8.0,9.0]"#));
     assert!(stdout.contains(r#""x":100.0"#));
 }
+
+fn run_blots_bin(args: &[&str], stdin: Option<&[u8]>) -> (Vec<u8>, Vec<u8>, bool) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_blots"));
+    cmd.args(args);
+    cmd.env_remove("NO_COLOR");
+    cmd.env_remove("TERM");
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("Failed to spawn blots binary");
+    if let Some(bytes) = stdin {
+        let mut handle = child.stdin.take().expect("Failed to open stdin");
+        handle.write_all(bytes).expect("Failed to write stdin");
+    }
+
+    let output = child.wait_with_output().expect("Failed to wait on blots");
+    (output.stdout, output.stderr, output.status.success())
+}
+
+fn encode_utf16(text: &str, bom: [u8; 2], to_bytes: fn(u16) -> [u8; 2]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.extend_from_slice(&bom);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&to_bytes(unit));
+    }
+    bytes
+}
+
+#[test]
+fn test_utf8_bom_and_repeated_bom_inputs() {
+    let (stdout, stderr, success) = run_blots_bin(
+        &["output r = inputs.x"],
+        Some(b"\xEF\xBB\xBF{\"x\": 7}\r\n"),
+    );
+    assert!(success, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), r#"{"r":7.0}"#);
+
+    let (stdout, stderr, success) = run_blots_bin(
+        &["output r = inputs.x"],
+        Some(b"\xEF\xBB\xBF\xEF\xBB\xBF{\"x\": 9}\r\n"),
+    );
+    assert!(success, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), r#"{"r":9.0}"#);
+
+    let (stdout, stderr, success) =
+        run_blots_bin(&["-i", "\u{feff}{\"x\": 5}", "output r = inputs.x"], None);
+    assert!(success, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), r#"{"r":5.0}"#);
+
+    let (stdout, stderr, success) = run_blots_bin(&["output r = 1"], Some(b"\xEF\xBB\xBF"));
+    assert!(success, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), r#"{"r":1.0}"#);
+}
+
+#[test]
+fn test_utf8_bom_and_utf16_source_files_and_format() {
+    for bytes in [
+        b"\xEF\xBB\xBFoutput r = 42\r\n".to_vec(),
+        encode_utf16("output r = 42\r\n", [0xFF, 0xFE], u16::to_le_bytes),
+        encode_utf16("output r = 42\r\n", [0xFE, 0xFF], u16::to_be_bytes),
+    ] {
+        let mut source = NamedTempFile::new().unwrap();
+        source.write_all(&bytes).unwrap();
+        let (stdout, stderr, success) = run_blots_bin(&[source.path().to_str().unwrap()], None);
+        assert!(success, "stderr: {}", String::from_utf8_lossy(&stderr));
+        assert_eq!(String::from_utf8_lossy(&stdout).trim(), r#"{"r":42.0}"#);
+
+        let formatted = NamedTempFile::new().unwrap();
+        let (_, stderr, success) = run_blots_bin(
+            &[
+                "--format",
+                source.path().to_str().unwrap(),
+                formatted.path().to_str().unwrap(),
+            ],
+            None,
+        );
+        assert!(success, "stderr: {}", String::from_utf8_lossy(&stderr));
+        assert_eq!(
+            fs::read_to_string(formatted.path()).unwrap().trim(),
+            "output r = 42"
+        );
+    }
+}
+
+#[test]
+fn test_utf8_bom_and_utf16_stdin_evaluate_and_json() {
+    for bytes in [
+        b"\xEF\xBB\xBFoutput r = inputs.s\r\n".to_vec(),
+        encode_utf16("output r = inputs.s\r\n", [0xFF, 0xFE], u16::to_le_bytes),
+        encode_utf16("output r = inputs.s\r\n", [0xFE, 0xFF], u16::to_be_bytes),
+    ] {
+        let (stdout, stderr, success) =
+            run_blots_bin(&["-e", "-i", r#"{"s": "café"}"#], Some(&bytes));
+        assert!(success, "stderr: {}", String::from_utf8_lossy(&stderr));
+        assert_eq!(String::from_utf8_lossy(&stdout).trim(), r#"{"r":"café"}"#);
+    }
+
+    let utf16_json = encode_utf16(r#"{"x": 11}"#, [0xFF, 0xFE], u16::to_le_bytes);
+    let (stdout, stderr, success) = run_blots_bin(&["output r = inputs.x"], Some(&utf16_json));
+    assert!(success, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), r#"{"r":11.0}"#);
+}
+
+#[test]
+fn test_invalid_encoding_on_stdin_reports_error() {
+    for bad in [
+        b"\x80\x81".as_slice(),
+        b"\xFF\xFE\x61".as_slice(),
+        b"\xFF\xFE\x00\xD8".as_slice(),
+    ] {
+        let (_, stderr, success) = run_blots_bin(&["output r = 1"], Some(bad));
+        assert!(!success);
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("[input error] Failed to read stdin:"),
+            "stderr: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+
+        let (_, stderr, success) = run_blots_bin(&["-e"], Some(bad));
+        assert!(!success);
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("[input error] Failed to read stdin:"),
+            "stderr: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+}
+
+#[test]
+fn test_deeply_nested_expression_does_not_overflow_stack() {
+    let source = format!("output r = {}1{}", "(".repeat(155), ")".repeat(155));
+    let (stdout, stderr, success) = run_blots_bin(&["-e"], Some(source.as_bytes()));
+    assert!(success, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(String::from_utf8_lossy(&stdout).trim(), r#"{"r":1.0}"#);
+}
+
+#[test]
+fn test_redirected_evaluation_error_has_no_ansi_escapes() {
+    let (stdout, stderr, success) = run_blots_bin(&["output r = missing_name"], None);
+    assert!(!success);
+    assert!(
+        !stdout.contains(&0x1B),
+        "stdout contained ESC: {:?}",
+        String::from_utf8_lossy(&stdout)
+    );
+    assert!(
+        !stderr.contains(&0x1B),
+        "stderr contained ESC: {:?}",
+        String::from_utf8_lossy(&stderr)
+    );
+}
+
+#[test]
+fn test_powershell_completions() {
+    let (stdout, stderr, success) = run_blots_bin(&["--completions", "powershell"], None);
+    assert!(success, "stderr: {}", String::from_utf8_lossy(&stderr));
+    let script = String::from_utf8_lossy(&stdout);
+    assert!(script.contains("Register-ArgumentCompleter -Native -CommandName 'blots'"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_windows_unquoted_json_input_prints_powershell_hint() {
+    let (_, stderr, success) = run_blots_bin(&["-i", "{x: 42}", "output r = inputs.x"], None);
+    assert!(!success);
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(stderr.contains("[input error]"), "stderr: {}", stderr);
+    assert!(
+        stderr.contains("Windows PowerShell 5.1 strips double quotes")
+            && stderr.contains(r#"'{\"x\": 42}'"#),
+        "stderr: {}",
+        stderr
+    );
+}
